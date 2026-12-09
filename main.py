@@ -6,7 +6,7 @@ from handlers import (
     start, callback, upload_file, alive, wantcheck, help_cmd, stats, users,
     broadcast, settings_cmd, setchannel, addpremium, removepremium, premium,
     genlink, batch, universal_link, special_link, shortener, store, store_channel,
-    listfiles, deletefile, cancel
+    listfiles, deletefile, cancel, done
 )
 
 logging.basicConfig(
@@ -32,7 +32,7 @@ def main():
         "start": start, "alive": alive, "wantCheck": wantcheck, "help": help_cmd,
         "stats": stats, "users": users, "broadcast": broadcast, "settings": settings_cmd,
         "setchannel": setchannel, "addpremium": addpremium, "remove_premium": removepremium,
-        "premium": premium, "genlink": genlink, "batch": batch,
+        "premium": premium, "genlink": genlink, "batch": batch, "done": done,
         "universal_link": universal_link, "special_link": special_link,
         "shortener": shortener, "store": store, "store_channel": store_channel,
         "files": listfiles, "deletefile": deletefile, "cancel": cancel,

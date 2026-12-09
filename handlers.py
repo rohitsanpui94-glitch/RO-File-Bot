@@ -7,6 +7,7 @@ from config import settings
 
 log = logging.getLogger(__name__)
 CODE_CHARS = string.ascii_letters + string.digits
+MAX_BATCH_FILES = 50
 
 def db(context): return context.bot_data["db"]
 def cfg(context): return context.bot_data["settings"]
@@ -48,6 +49,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if payload.startswith("f_"):
             await deliver_file(update, context, payload[2:])
             return
+        if payload.startswith("batch_"):
+            await deliver_batch(update, context, payload[6:])
+            return
         if payload.startswith("m_"):
             await deliver_message(update, context, payload[2:])
             return
@@ -63,7 +67,7 @@ async def deliver_file(update, context, code):
     if not await check_join(update, context, uid):
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("📢 Join Channel", url=cfg(context).FORCE_JOIN_URL)],
-            [InlineKeyboardButton("♻️ I've Joined — Verify", callback_data=f"verify:{code}")]
+            [InlineKeyboardButton("♻️ I've Joined — Verify", callback_data=f"verify:f_{code}")]
         ])
         await update.message.reply_text("🔒 <b>JOIN REQUIRED</b>\n\nJoin our updates channel first, then tap Verify.", parse_mode=ParseMode.HTML, reply_markup=kb)
         return
@@ -86,6 +90,52 @@ async def deliver_file(update, context, code):
         log.exception("File delivery failed")
         await update.message.reply_text("⚠️ Couldn't deliver this file right now. Please try again later.")
 
+async def deliver_batch(update, context, code):
+    uid = update.effective_user.id
+    if not await check_join(update, context, uid):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📢 Join Channel", url=cfg(context).FORCE_JOIN_URL)],
+            [InlineKeyboardButton("♻️ I've Joined — Verify", callback_data=f"verify:batch_{code}")]
+        ])
+        await update.message.reply_text("🔒 <b>JOIN REQUIRED</b>\n\nJoin our updates channel first, then tap Verify.", parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    await deliver_batch_to_chat(context, uid, code, update.message)
+
+async def deliver_batch_to_chat(context, uid, code, reply_message):
+    d = db(context)
+    batch_doc = d.get_batch(code)
+    if not batch_doc:
+        await reply_message.reply_text("❌ This batch link is invalid or has expired.")
+        return
+    if not d.can_download(uid, cfg(context).FREE_DAILY_LIMIT):
+        used = d.downloads_used(uid)
+        await reply_message.reply_text(
+            f"🚫 <b>DAILY FREE LIMIT REACHED</b>\n\nYou've used {used}/{cfg(context).FREE_DAILY_LIMIT} free downloads today.\n\n💎 Contact {cfg(context).PREMIUM_CONTACT} for Premium access.",
+            parse_mode=ParseMode.HTML, reply_markup=premium_keyboard(context))
+        return
+    delivered = 0
+    try:
+        for item in batch_doc.get("items", []):
+            sent = await send_file(context, uid, item)
+            delivered += 1
+            await schedule_delete(context, uid, sent.message_id, cfg(context).DELETE_AFTER_SECONDS)
+            # Small pause reduces the chance of Telegram flood limits for larger batches.
+            await asyncio.sleep(0.25)
+        if delivered:
+            d.count_download(uid)  # One complete batch consumes one free download.
+        await reply_message.reply_text(
+            f"✅ <b>BATCH DELIVERED</b>\n\n📁 {batch_doc.get('name', 'Your batch')}\n📦 Files sent: {delivered}/{len(batch_doc.get('items', []))}\n\nEach file message will be deleted after {cfg(context).DELETE_AFTER_SECONDS} seconds. Save them in time.",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        log.exception("Batch delivery failed after %s files", delivered)
+        if delivered:
+            d.count_download(uid)
+            await reply_message.reply_text(
+                f"⚠️ <b>PARTIAL BATCH DELIVERY</b>\n\nDelivered {delivered}/{len(batch_doc.get('items', []))} files. This batch counts as one download. Please contact the owner if files are missing.",
+                parse_mode=ParseMode.HTML)
+        else:
+            await reply_message.reply_text("⚠️ Couldn't deliver this batch right now. Please try again later.")
+
 async def send_file(context, chat_id, item):
     fid, typ = item["file_id"], item["file_type"]
     cap = item.get("caption") or f"📁 <b>{item.get('name','Your file')}</b>"
@@ -105,6 +155,42 @@ async def schedule_delete(context, chat_id, message_id, seconds):
         except Exception as e: log.info("Auto-delete skipped: %s", e)
     context.application.create_task(later())
 
+async def batch(update, context):
+    if not is_admin(update.effective_user.id, context):
+        return
+    if context.user_data.get("active_batch"):
+        await update.message.reply_text("⚠️ A batch is already in progress. Upload its files, then use /done or /cancel.")
+        return
+    title = " ".join(context.args).strip() if context.args else "My Batch"
+    context.user_data["active_batch"] = {"name": title[:100], "items": []}
+    await update.message.reply_text(
+        f"📦 <b>BATCH UPLOAD STARTED</b>\n\nTitle: <b>{title[:100]}</b>\n\nNow send your files one by one. When finished, send /done.\nUse /cancel to discard this batch.\n\nMaximum: {MAX_BATCH_FILES} files.",
+        parse_mode=ParseMode.HTML)
+
+async def done(update, context):
+    if not is_admin(update.effective_user.id, context):
+        return
+    active = context.user_data.get("active_batch")
+    if not active:
+        await update.message.reply_text("No active batch. Start one with /batch Season 1")
+        return
+    items = active.get("items", [])
+    if not items:
+        await update.message.reply_text("Your batch is empty. Send at least one file, or use /cancel.")
+        return
+    code = make_code()
+    doc = {"code": code, "name": active["name"], "items": items,
+           "created_by": update.effective_user.id, "created_at": datetime.now(timezone.utc)}
+    db(context).add_batch(doc)
+    context.user_data.pop("active_batch", None)
+    me = await context.bot.get_me()
+    link = f"https://t.me/{me.username}?start=batch_{code}"
+    await update.message.reply_text(
+        f"✅ <b>BATCH SAVED</b>\n\n📁 {doc['name']}\n📦 Files: {len(items)}\n\n🔗 <code>{link}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Open Batch Link", url=link)]])
+    )
+
 async def upload_file(update, context):
     uid = update.effective_user.id
     if not is_admin(uid, context):
@@ -112,13 +198,28 @@ async def upload_file(update, context):
     m = update.message
     fid, typ, default_name = file_id_from_message(m)
     if not fid:
-        if context.user_data.get("awaiting_name"):
+        if context.user_data.get("active_batch"):
+            await update.message.reply_text("Please send a supported media file, or use /done to finish /cancel to discard.")
+        elif context.user_data.get("awaiting_name"):
             context.user_data["pending_name"] = m.text.strip()
             context.user_data["awaiting_name"] = False
             await update.message.reply_text("Now send the file you want to save.")
         else:
             await update.message.reply_text("Send a video, document, audio, photo, animation or voice message to upload.")
         return
+
+    active = context.user_data.get("active_batch")
+    if active is not None:
+        if len(active["items"]) >= MAX_BATCH_FILES:
+            await update.message.reply_text(f"⚠️ Batch limit reached ({MAX_BATCH_FILES} files). Send /done to create the link.")
+            return
+        active["items"].append({
+            "name": default_name, "file_id": fid, "file_type": typ,
+            "caption": m.caption_html or ""
+        })
+        await m.reply_text(f"➕ Added to <b>{active['name']}</b>\nFiles in batch: {len(active['items'])}/{MAX_BATCH_FILES}\nSend next file or /done.", parse_mode=ParseMode.HTML)
+        return
+
     name = context.user_data.pop("pending_name", None) or default_name
     code = make_code()
     doc = {"code": code, "name": name, "file_id": fid, "file_type": typ,
@@ -136,7 +237,7 @@ async def help_cmd(update, context):
     await update.message.reply_text(
         "🧭 <b>RO FILE BOT COMMANDS</b>\n\n"
         "/start — Open menu\n/alive — Check bot status\n/wantCheck — Check status\n"
-        "/genlink — Generate link for a saved file\n/batch — Create a batch link\n"
+        "/genlink — Generate link for a saved file\n/batch TITLE — Start multi-file batch\n/done — Finish batch and generate one link\n/cancel — Discard active batch\n"
         "/universal_link — Universal link\n/special_link — Special link\n/shortener — Shorten a URL\n"
         "/store — Save a message\n/store_channel — Save a channel post (forward it)\n"
         "/files — List files\n/deletefile CODE — Delete file\n/settings — Settings\n"
@@ -160,14 +261,18 @@ async def callback(update, context):
     elif data == "myfiles":
         await q.edit_message_text("Your download links remain available in the original chats. Use /start with a file link to retrieve one.")
     elif data.startswith("verify:"):
-        code = data.split(":",1)[1]
+        payload = data.split(":", 1)[1]
         if await check_join(update, context, uid):
-            class Dummy: pass
-            fake = Dummy(); fake.effective_user = q.from_user; fake.message = q.message
-            await q.edit_message_text("✅ Membership verified. Sending your file…")
-            await deliver_file_from_callback(q, context, code)
+            await q.edit_message_text("✅ Membership verified. Sending your download…")
+            if payload.startswith("batch_"):
+                await deliver_batch_to_chat(context, uid, payload[6:], q.message)
+            elif payload.startswith("f_"):
+                await deliver_file_from_callback(q, context, payload[2:])
+            else:
+                await q.message.reply_text("Invalid download link.")
         else:
             await q.answer("You haven't joined the channel yet.", show_alert=True)
+
 async def deliver_file_from_callback(q, context, code):
     uid = q.from_user.id; d = db(context); item = d.get_file(code)
     if not item:
@@ -181,7 +286,7 @@ async def deliver_file_from_callback(q, context, code):
         log.exception("Callback delivery failed"); await q.message.reply_text("Delivery failed. Please retry.")
 async def stats(update, context):
     if not is_admin(update.effective_user.id, context): return
-    d=db(context); await update.message.reply_text(f"📊 Users: {d.db.users.count_documents({})}\nFiles: {d.db.files.count_documents({})}\nPremium: {d.db.users.count_documents({'premium': True})}")
+    d=db(context); await update.message.reply_text(f"📊 Users: {d.db.users.count_documents({})}\nFiles: {d.db.files.count_documents({})}\nBatches: {d.db.batches.count_documents({})}\nPremium: {d.db.users.count_documents({'premium': True})}")
 async def users(update, context):
     if not is_admin(update.effective_user.id, context): return
     await update.message.reply_text(f"👥 Registered users: {db(context).db.users.count_documents({})}")
@@ -233,8 +338,6 @@ async def deletefile(update, context):
     if not is_admin(update.effective_user.id, context): return
     if not context.args: await update.message.reply_text("Usage: /deletefile CODE"); return
     n=db(context).delete_file(context.args[0]); await update.message.reply_text("🗑️ Deleted." if n else "Code not found.")
-async def batch(update, context):
-    await update.message.reply_text("Batch upload flow is planned for the next module. Use /store for individual message storage.")
 async def universal_link(update, context):
     await update.message.reply_text("Send /genlink FILE_CODE to create a universal deep link for a saved file.")
 async def special_link(update, context):
@@ -259,4 +362,8 @@ async def deliver_message(update, context, code):
         copied=await context.bot.copy_message(chat_id=update.effective_chat.id, from_chat_id=item["chat_id"], message_id=item["message_id"])
         await schedule_delete(context, update.effective_chat.id, copied.message_id, cfg(context).DELETE_AFTER_SECONDS)
     except Exception: await update.message.reply_text("Could not retrieve this saved message.")
-async def cancel(update, context): await update.message.reply_text("Operation cancelled.")
+async def cancel(update, context):
+    if context.user_data.pop("active_batch", None) is not None:
+        await update.message.reply_text("🗑️ Active batch discarded. No link was created.")
+    else:
+        await update.message.reply_text("No active batch to cancel.")
